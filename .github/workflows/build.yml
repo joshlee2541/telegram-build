@@ -20,6 +20,19 @@ on:
           - standalone   # app id org.telegram.messenger.web  (installs next to the official Telegram)
           - release      # app id org.telegram.messenger      (conflicts with the official Telegram)
           - debug        # app id org.telegram.messenger.beta (debuggable, bigger)
+      rebrand:
+        description: "Rebrand the app (new name, package id and icon)"
+        type: boolean
+        default: true
+      app_name:
+        description: "New app name (must not contain 'Telegram')"
+        default: "Fologram"
+      package_name:
+        description: "New Android package id, e.g. com.yourname.fologram (the standalone build adds .web)"
+        default: "io.github.joshlee2541.fologram"
+      icon_file:
+        description: "Icon image in the repo root (square PNG, logo inside the centre 60%)"
+        default: "fologram-icon.png"
       upstream_repo:
         description: "Repo used to fill in the missing submodules (and for source=official)"
         default: "DrKLO/Telegram"
@@ -37,6 +50,10 @@ jobs:
     env:
       SOURCE: ${{ inputs.source }}
       VARIANT: ${{ inputs.variant }}
+      REBRAND: ${{ inputs.rebrand }}
+      APP_NAME: ${{ inputs.app_name }}
+      PKG_NAME: ${{ inputs.package_name }}
+      ICON_FILE: ${{ inputs.icon_file }}
       UP_REPO: ${{ inputs.upstream_repo }}
       UP_REF: ${{ inputs.upstream_ref }}
     steps:
@@ -141,6 +158,108 @@ jobs:
           fi
           df -h /
 
+      - name: Rebrand the app (name, package id, icon)
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [ "$REBRAND" != "true" ]; then echo "Rebrand is off - building the plain source."; exit 0; fi
+
+          [[ "$APP_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,29}$ ]] || { echo "::error::app_name may only contain letters, numbers, spaces and . _ - (max 30 characters)"; exit 1; }
+          [[ "${APP_NAME,,}" != *telegram* ]] || { echo "::error::Telegram's rules do not allow 'Telegram' in the name of an unofficial app. Pick another app_name."; exit 1; }
+          [[ "$PKG_NAME" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]] || { echo "::error::package_name must look like com.yourname.app (lowercase letters, digits, underscores, at least two parts)"; exit 1; }
+          [[ "$PKG_NAME" != org.telegram.* ]] || { echo "::error::Pick a package_name that is not under org.telegram"; exit 1; }
+
+          # 1) app name shown under the icon
+          STR=TMessagesProj/src/main/res/values/strings.xml
+          sed -i -E "s|(<string name=\"AppName\">)[^<]*(</string>)|\1${APP_NAME}\2|; s|(<string name=\"AppNameBeta\">)[^<]*(</string>)|\1${APP_NAME} Beta\2|" "$STR"
+          grep -q "<string name=\"AppName\">${APP_NAME}</string>" "$STR" || { echo "::error::Could not set the app name"; exit 1; }
+
+          # 2) package id
+          sed -i -E "s|^APP_PACKAGE=.*|APP_PACKAGE=${PKG_NAME}|" gradle.properties
+          grep -q "^APP_PACKAGE=${PKG_NAME}\$" gradle.properties || { echo "::error::Could not set the package id"; exit 1; }
+
+          # 3) the bundled (dummy) google-services.json only knows Telegram's package names
+          python3 - "$PKG_NAME" <<'PY'
+          import json, copy, glob, sys
+          pkg = sys.argv[1]
+          mapping = {"org.telegram.messenger": pkg,
+                     "org.telegram.messenger.beta": pkg + ".beta",
+                     "org.telegram.messenger.web": pkg + ".web"}
+          for f in glob.glob("**/google-services.json", recursive=True):
+              if "/build/" in f:
+                  continue
+              d = json.load(open(f))
+              have = {c["client_info"]["android_client_info"]["package_name"] for c in d["client"]}
+              for c in list(d["client"]):
+                  new = mapping.get(c["client_info"]["android_client_info"]["package_name"])
+                  if new and new not in have:
+                      n = copy.deepcopy(c)
+                      n["client_info"]["android_client_info"]["package_name"] = new
+                      d["client"].append(n)
+                      have.add(new)
+              json.dump(d, open(f, "w"), indent=2)
+              print("patched", f)
+          PY
+
+          # 4) launcher icon
+          ICON="$GITHUB_WORKSPACE/$ICON_FILE"
+          if [ ! -f "$ICON" ]; then
+            echo "::warning::Icon '$ICON_FILE' not found in the repo root - keeping the old icons. Upload it and run again."
+          else
+            python3 -c "import PIL" 2>/dev/null || pip install --quiet pillow
+            python3 - "$ICON" TMessagesProj/src/main/res <<'PY'
+          import os, sys
+          from PIL import Image, ImageDraw
+          src, res = sys.argv[1], sys.argv[2]
+          im = Image.open(src).convert("RGBA")
+          w, h = im.size
+          if w != h:
+              s = min(w, h)
+              im = im.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
+              w = h = s
+          dens = {"mdpi": (48, 108), "hdpi": (72, 162), "xhdpi": (96, 216), "xxhdpi": (144, 324), "xxxhdpi": (192, 432)}
+          c = int(w * (1 - 72 / 108) / 2)
+          core = im.crop((c, c, w - c, h - c))   # the part that stays visible in an adaptive icon
+          for d, (leg, fg) in dens.items():
+              os.makedirs(f"{res}/mipmap-{d}", exist_ok=True)
+              im.resize((fg, fg), Image.LANCZOS).save(f"{res}/mipmap-{d}/fologram_foreground.png")
+              big = leg * 4
+              base = core.resize((big, big), Image.LANCZOS)
+              for name, shape in (("fologram_launcher", "rect"), ("fologram_launcher_round", "circle")):
+                  m = Image.new("L", (big, big), 0)
+                  dr = ImageDraw.Draw(m)
+                  if shape == "circle":
+                      dr.ellipse((0, 0, big - 1, big - 1), fill=255)
+                  else:
+                      dr.rounded_rectangle((0, 0, big - 1, big - 1), radius=int(big * 0.22), fill=255)
+                  out = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+                  out.paste(base, (0, 0), m)
+                  out.resize((leg, leg), Image.LANCZOS).save(f"{res}/mipmap-{d}/{name}.png")
+          r, g, b, _ = im.getpixel((4, 4))
+          os.makedirs(f"{res}/drawable", exist_ok=True)
+          os.makedirs(f"{res}/mipmap-anydpi-v26", exist_ok=True)
+          open(f"{res}/drawable/fologram_icon_bg.xml", "w").write(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">\n'
+              '    <solid android:color="#%02X%02X%02X" />\n</shape>\n' % (r, g, b))
+          adaptive = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                      '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                      '    <background android:drawable="@drawable/fologram_icon_bg" />\n'
+                      '    <foreground android:drawable="@mipmap/fologram_foreground" />\n'
+                      '</adaptive-icon>\n')
+          for name in ("fologram_launcher", "fologram_launcher_round"):
+              open(f"{res}/mipmap-anydpi-v26/{name}.xml", "w").write(adaptive)
+          print("icon resources written")
+          PY
+            # point every launcher entry (main + the alternate-icon aliases) at the new icon
+            find TMessagesProj TMessagesProj_App* -name 'AndroidManifest*.xml' -not -path '*/build/*' \
+              \( -path '*/config/*' -o -path '*/src/main/*' \) -print0 | xargs -0 sed -i -E \
+              -e 's#android:icon="@mipmap/(ic|icon_[0-9])_launcher[a-z_]*"#android:icon="@mipmap/fologram_launcher"#' \
+              -e 's#android:roundIcon="@mipmap/(ic|icon_[0-9])_launcher[a-z_]*"#android:roundIcon="@mipmap/fologram_launcher_round"#'
+            grep -rq 'fologram_launcher' TMessagesProj/src/main/AndroidManifest.xml || { echo "::error::Icon wiring failed"; exit 1; }
+          fi
+          echo "Rebranded as '$APP_NAME' ($PKG_NAME)."
+
       - name: Show what we are building
         working-directory: ${{ steps.src.outputs.dir }}
         run: |
@@ -193,17 +312,18 @@ jobs:
         run: |
           set -euo pipefail
           VERSION=$(grep '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2)
+          if [ "$REBRAND" = "true" ]; then NAME=$(echo "$APP_NAME" | tr 'A-Z ' 'a-z-'); else NAME=telegram; fi
           mkdir -p "$GITHUB_WORKSPACE/out"
           find . -path '*/build/outputs/apk/*' -name '*.apk' -print | while read -r f; do
             echo "Found: $f"
-            cp "$f" "$GITHUB_WORKSPACE/out/telegram-${VERSION}-${VARIANT}.apk"
+            cp "$f" "$GITHUB_WORKSPACE/out/${NAME}-${VERSION}-${VARIANT}.apk"
           done
           ls -lh "$GITHUB_WORKSPACE/out"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: telegram-${{ inputs.variant }}-apk
+          name: apk-${{ inputs.variant }}
           path: out/*.apk
           if-no-files-found: error
           retention-days: 14
